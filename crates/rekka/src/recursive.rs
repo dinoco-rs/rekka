@@ -434,12 +434,11 @@ where
     async fn run(&self, token: &str, env: &RecursiveEnv) {
         let name = self.spec.name;
         let source = self.spec.source;
-        let shared = &env.client.shared;
         let internal = self.spec.internal;
         let shutdown_timeout = if internal { Some(Duration::ZERO) } else { env.shutdown_timeout };
         let started = Instant::now();
         if !internal {
-            shared.emit(|| JobEvent::new(source, name, JobEventKind::Started));
+            env.client.emit(|| JobEvent::new(source, name, JobEventKind::Started));
         }
 
         // Fora do scrutinee: o temporário de um `match` vive até o fim do statement, através do `.await`.
@@ -502,7 +501,7 @@ where
         if internal {
             return;
         }
-        shared.emit(|| JobEvent {
+        env.client.emit(|| JobEvent {
             error: outcome.err(),
             elapsed: Some(started.elapsed()),
             ..JobEvent::new(source, name, kind)

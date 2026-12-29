@@ -12,7 +12,7 @@ Rekka is a Rust library for Redis-backed job queues and a typed cache, built to 
 │   │   ├── src/
 │   │   │   ├── runtime.rs  QueuesBuilder (configuration, validation, start) and Queues (running handle)
 │   │   │   ├── worker.rs   RekkaWorker options and the queue loop: claim, heartbeat, reaper, finalize (shared by queues and workflow steps)
-│   │   │   ├── workflow.rs register_workflow steps (`start_with`/`then`), StepResult, IntoStepResult; each step is a queue under the entry queue's hash tag
+│   │   │   ├── workflow.rs register_workflow steps (`start_with`/`then`), StepResult, IntoStepResult, and WorkflowClient/WorkflowStep, which enqueue at any later step; each step is a queue under the entry queue's hash tag
 │   │   │   ├── recursive.rs Recurring workers (`interval` or `cron_time`) and reconcile (one instance per cycle via a Redis lock; reconcile counts its interval from the end of the previous run)
 │   │   │   ├── cron.rs     Cron expression parser (node-cron format, optional seconds) and next-occurrence search
 │   │   │   ├── client.rs   RekkaClient (enqueue, remove, state, stats, purge), ReconcileHandler
@@ -22,7 +22,7 @@ Rekka is a Rust library for Redis-backed job queues and a typed cache, built to 
 │   │   │   ├── handler.rs  JobFn / TaskFn: the job first, then up to 8 extractors; `call` boxes the handler future; FutureSize
 │   │   │   ├── context.rs  FromContext, RekkaContext, RekkaData; extractor impls for JobHandler and RekkaClient
 │   │   │   ├── cache.rs    Cache, CacheBuilder, RekkaCache
-│   │   │   ├── event.rs    JobEvent, JobEventKind, EventSource
+│   │   │   ├── event.rs    JobEvent, JobEventKind, EventSource; EventFn (the event first, then up to 8 extractors), EventOutput (sync or async) and Delivery, the background queue of an async handler
 │   │   │   ├── scripts.rs  Every Lua script plus the Redis data model of a queue (read its header)
 │   │   │   ├── janitor.rs  Periodic repair of inconsistent state, purge
 │   │   │   └── keys.rs, util.rs, error.rs
@@ -42,7 +42,8 @@ Rekka is a Rust library for Redis-backed job queues and a typed cache, built to 
 - Code comments and rustdoc are written in Portuguese; READMEs and the public documentation are written in English and Portuguese.
 - Every state change on a queue happens inside a Lua script in `scripts.rs`, using the Redis clock (`TIME`). Keep it that way: no read-modify-write from Rust.
 - All keys of a queue share the `{queue}` hash tag. Recurring workers use `{rec:<name>}`. Workflow step `n` lives under `prefix:{entry}:n:`, in the entry queue's slot, so `ADVANCE` completes one step and enqueues the next in one script.
-- `JobHandler` is an extractor like any other (`FromContext`): handlers get the job first and only declare what they use. New per-run data goes into `JobHandler`/`RekkaContext::job`, not into the handler signature.
+- `JobHandler` is an extractor like any other (`FromContext`): handlers get the job first (the event, in `on_event`) and only declare what they use. New per-run data goes into `JobHandler`/`RekkaContext::job`, not into the handler signature.
+- A sync `on_event` handler runs inside the job's task. An async one never does: `Shared::emit` only queues the event, and `Delivery::run` hands them over one at a time, outliving every worker so that `join`/`shutdown` return with the queue empty (or at `shutdown_timeout`). Don't await a user's event handler from a job.
 - Configuration errors are caught in `QueuesBuilder::check` and extractor validation in `start()`, so a misconfigured service fails at boot, not on the first job.
 
 ## Tests

@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
+use serde::Serialize;
 use tracing::warn;
 
 use crate::buffer::{Buffer, Entry};
@@ -11,11 +12,12 @@ use crate::cache::Cache;
 use crate::conn::RedisConn;
 use crate::context::DataMap;
 use crate::error::{RekkaError, Result};
-use crate::event::{EventHandler, JobEvent};
+use crate::event::{EventSink, JobEvent};
 use crate::job::{RekkaQueue, ToTaskId};
-use crate::keys::QueueKeys;
+use crate::keys::{QueueAddr, QueueKeys};
 use crate::scripts;
 use crate::util::millis;
+use crate::workflow::{WorkflowClient, WorkflowInfo};
 
 pub(crate) type KeyFn<J> = Arc<dyn Fn(&J) -> String + Send + Sync>;
 
@@ -28,7 +30,9 @@ pub(crate) struct Shared {
     pub(crate) data: DataMap,
     /// `TypeId` do job -> `KeyFn<J>` (para gravar a key de concorrência já no enqueue).
     pub(crate) key_fns: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
-    pub(crate) on_event: Option<EventHandler>,
+    /// Workflows registrados, pelo nome da fila de entrada.
+    pub(crate) workflows: HashMap<&'static str, WorkflowInfo>,
+    pub(crate) on_event: Option<EventSink>,
     pub(crate) completed_ttl_ms: u64,
     /// Buffer local dos enqueues feitos com o Redis fora do ar (`None` = desligado).
     pub(crate) buffer: Option<Arc<Buffer>>,
@@ -38,14 +42,6 @@ impl Shared {
     #[inline]
     pub(crate) fn events_enabled(&self) -> bool {
         self.on_event.is_some()
-    }
-
-    pub(crate) fn emit(&self, event: impl FnOnce() -> JobEvent) {
-        if let Some(handler) = &self.on_event {
-            let event = event();
-            // Um pânico no handler de eventos nunca pode derrubar o worker.
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(event)));
-        }
     }
 
     fn key_fn<J: RekkaQueue>(&self) -> Option<&KeyFn<J>> {
@@ -114,12 +110,15 @@ pub struct QueueStats {
     pub locked_keys: u64,
 }
 
-enum Due {
+/// Quando um job fica disponível.
+pub(crate) enum Due {
     In(Duration),
     At(DateTime<Utc>),
 }
 
 impl Due {
+    pub(crate) const NOW: Self = Self::In(Duration::ZERO);
+
     fn encode(&self) -> String {
         match self {
             Self::In(d) => format!("+{}", millis(*d)),
@@ -137,6 +136,30 @@ impl Due {
                 .map_or_else(|| self.encode(), |at| Self::At(at).encode()),
             _ => self.encode(),
         }
+    }
+}
+
+/// Um job pronto para o script de enqueue.
+pub(crate) struct Prepared {
+    id: String,
+    payload: String,
+    due: Due,
+    /// Key de concorrência (vazia sem `concurrency_by_key`).
+    key: String,
+}
+
+impl Prepared {
+    pub(crate) fn new<T: Serialize>(id: String, input: &T, due: Due, key: Option<&KeyFn<T>>) -> Result<Self> {
+        if id.is_empty() {
+            return Err(RekkaError::InvalidTaskId);
+        }
+        let payload = serde_json::to_string(input)?;
+        let key = key.map(|f| f(input)).unwrap_or_default();
+        Ok(Self { id, payload, due, key })
+    }
+
+    pub(crate) fn payload(&self) -> &str {
+        &self.payload
     }
 }
 
@@ -168,7 +191,7 @@ impl RekkaClient {
     /// vai para o buffer local e o retorno é [`Enqueued::Buffered`] (o mesmo vale para
     /// `schedule`, `schedule_in` e `immediate_many`).
     pub async fn immediate<J: RekkaQueue>(&self, job: J) -> Result<Enqueued> {
-        self.enqueue_one(job, Due::In(Duration::ZERO), false).await
+        self.enqueue_one(job, Due::NOW, false).await
     }
 
     /// Agenda para um instante (upsert pelo `task_id`).
@@ -183,7 +206,13 @@ impl RekkaClient {
 
     /// Enfileira vários jobs para execução imediata usando poucas viagens ao Redis.
     pub async fn immediate_many<J: RekkaQueue>(&self, jobs: impl IntoIterator<Item = J>) -> Result<Vec<Enqueued>> {
-        self.enqueue_many(jobs.into_iter().map(|j| (j, Due::In(Duration::ZERO))), false).await
+        self.enqueue_many(jobs.into_iter().map(|j| (j, Due::NOW)), false).await
+    }
+
+    /// Acesso aos passos do workflow cujo job de entrada é `J`, para enfileirar direto em
+    /// qualquer um deles, sem passar pelos anteriores. Ver [`WorkflowClient`].
+    pub fn workflow<J: RekkaQueue>(&self) -> WorkflowClient<J> {
+        WorkflowClient::new(self.clone())
     }
 
     /// Remove um job. Se estiver executando, ele termina mas o resultado é descartado.
@@ -241,9 +270,15 @@ impl RekkaClient {
         self.shared.conn.clone()
     }
 
+    pub(crate) fn emit(&self, event: impl FnOnce() -> JobEvent) {
+        if let Some(sink) = &self.shared.on_event {
+            sink.send(event(), self);
+        }
+    }
+
     async fn enqueue_one<J: RekkaQueue>(&self, job: J, due: Due, only_new: bool) -> Result<Enqueued> {
         let mut out = self.enqueue_many(std::iter::once((job, due)), only_new).await?;
-        out.pop().ok_or_else(|| RekkaError::Protocol("empty enqueue reply".into()))
+        out.pop().ok_or_else(empty_reply)
     }
 
     async fn enqueue_many<J: RekkaQueue>(
@@ -251,8 +286,19 @@ impl RekkaClient {
         jobs: impl Iterator<Item = (J, Due)>,
         only_new: bool,
     ) -> Result<Vec<Enqueued>> {
-        let keys = QueueKeys::new(&self.shared.prefix, J::NAME);
         let key_fn = self.shared.key_fn::<J>();
+        let jobs = jobs.map(|(job, due)| Prepared::new(job.task_id(), &job, due, key_fn));
+        self.enqueue(QueueAddr { root: J::NAME, step: 0 }, jobs, only_new).await
+    }
+
+    /// Enfileira em `addr`, em lotes; para no primeiro job inválido, sem enviar o lote dele.
+    pub(crate) async fn enqueue(
+        &self,
+        addr: QueueAddr,
+        jobs: impl Iterator<Item = Result<Prepared>>,
+        only_new: bool,
+    ) -> Result<Vec<Enqueued>> {
+        let keys = addr.keys(&self.shared.prefix);
         let mode = if only_new { "n" } else { "u" };
         // O reconcile não usa o buffer: com o Redis fora ele falha, e roda de novo quando o Redis volta.
         let buffer = if only_new { None } else { self.shared.buffer.as_deref() };
@@ -261,23 +307,15 @@ impl RekkaClient {
         let mut jobs = jobs.peekable();
 
         while jobs.peek().is_some() {
-            let mut chunk = Vec::new();
-            for (job, due) in jobs.by_ref().take(ENQUEUE_CHUNK) {
-                let id = job.task_id();
-                if id.is_empty() {
-                    return Err(RekkaError::InvalidTaskId);
-                }
-                let payload = serde_json::to_string(&job)?;
-                let key = key_fn.map(|f| f(&job)).unwrap_or_default();
-                chunk.push((id, payload, due, key));
-            }
+            let chunk = jobs.by_ref().take(ENQUEUE_CHUNK).collect::<Result<Vec<_>>>()?;
             let entries = || {
-                let entry = |(id, p, due, k): &(String, String, Due, String)| Entry {
-                    q: J::NAME.to_owned(),
-                    id: id.clone(),
-                    p: p.clone(),
-                    due: due.buffered(),
-                    k: k.clone(),
+                let entry = |job: &Prepared| Entry {
+                    q: addr.root.to_owned(),
+                    s: addr.step,
+                    id: job.id.clone(),
+                    p: job.payload.clone(),
+                    due: job.due.buffered(),
+                    k: job.key.clone(),
                 };
                 chunk.iter().map(entry).collect::<Vec<_>>()
             };
@@ -286,9 +324,11 @@ impl RekkaClient {
                 out.extend(std::iter::repeat_n(Enqueued::Buffered, chunk.len()));
                 continue;
             }
-            let dues: Vec<String> = chunk.iter().map(|(_, _, due, _)| due.encode()).collect();
-            let jobs =
-                chunk.iter().zip(&dues).map(|((id, p, _, k), due)| (id.as_str(), p.as_str(), due.as_str(), k.as_str()));
+            let dues: Vec<String> = chunk.iter().map(|job| job.due.encode()).collect();
+            let jobs = chunk
+                .iter()
+                .zip(&dues)
+                .map(|(job, due)| (job.id.as_str(), job.payload.as_str(), due.as_str(), job.key.as_str()));
             match (send_jobs(&mut conn, &keys, mode, jobs).await, buffer) {
                 (Ok(statuses), _) => out.extend(statuses),
                 (Err(RekkaError::Redis(e)), Some(buffer)) if e.is_io_error() => {
@@ -305,6 +345,10 @@ impl RekkaClient {
     }
 }
 
+pub(crate) fn empty_reply() -> RekkaError {
+    RekkaError::Protocol("empty enqueue reply".into())
+}
+
 /// Extractor usado no reconcile: adiciona jobs **somente se ainda não existirem**
 /// (nem tiverem sido concluídos há menos de `completed_ttl`), sem nunca duplicar
 /// ou interromper um job que já está na fila ou executando.
@@ -315,7 +359,7 @@ pub struct ReconcileHandler {
 
 impl ReconcileHandler {
     pub async fn add<J: RekkaQueue>(&self, job: J) -> Result<Enqueued> {
-        self.client.enqueue_one(job, Due::In(Duration::ZERO), true).await
+        self.client.enqueue_one(job, Due::NOW, true).await
     }
 
     pub async fn add_at<J: RekkaQueue>(&self, job: J, at: DateTime<Utc>) -> Result<Enqueued> {
@@ -324,7 +368,7 @@ impl ReconcileHandler {
 
     /// Adiciona vários jobs em lote; retorna quantos foram criados.
     pub async fn add_many<J: RekkaQueue>(&self, jobs: impl IntoIterator<Item = J>) -> Result<usize> {
-        let out = self.client.enqueue_many(jobs.into_iter().map(|j| (j, Due::In(Duration::ZERO))), true).await?;
+        let out = self.client.enqueue_many(jobs.into_iter().map(|j| (j, Due::NOW)), true).await?;
         Ok(out.iter().filter(|s| **s == Enqueued::Created).count())
     }
 

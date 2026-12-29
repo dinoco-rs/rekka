@@ -21,7 +21,7 @@ use crate::client::{Enqueued, JobState, QueueStats, RekkaClient, Removed, Shared
 use crate::conn::RedisConn;
 use crate::context::{DataMap, RekkaContext};
 use crate::error::{RekkaError, Result};
-use crate::event::{EventHandler, EventSource, JobEvent};
+use crate::event::{EventFn, EventHandler, EventSink, EventSource};
 use crate::handler::{DEFAULT_MAX_FUTURE_SIZE, FutureSize, TaskFn};
 use crate::job::{RekkaQueue, ToTaskId};
 use crate::keys::{QueueAddr, validate_name};
@@ -29,14 +29,18 @@ use crate::recursive::{ErasedRecursive, RecursiveEnv, RecursiveWorker, RekkaRecu
 use crate::scripts;
 use crate::util::{Backoff, millis, stable_hash, supervise};
 use crate::worker::{ErasedWorker, LoopEnv, RekkaWorker, Worker};
-use crate::workflow::BuildWorkflow;
+use crate::workflow::{BuildWorkflow, WorkflowClient, WorkflowInfo, WorkflowParts};
+
+type Validate = fn(&RekkaContext) -> Result<()>;
 
 /// Configuração das filas. Criado com [`Queues::new`] e iniciado com [`QueuesBuilder::start`].
 pub struct QueuesBuilder {
     url: String,
     prefix: String,
     data: DataMap,
-    on_event: Option<EventHandler>,
+    /// O handler e a validação dos extractors dele.
+    on_event: Option<(EventHandler, Validate)>,
+    workflows: HashMap<&'static str, WorkflowInfo>,
     workers: Vec<Box<dyn ErasedWorker>>,
     key_fns: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
     recursive: Vec<Box<dyn ErasedRecursive>>,
@@ -92,12 +96,25 @@ impl QueuesBuilder {
         self
     }
 
-    /// Recebe os eventos de todos os jobs. Deve ser rápido: roda na task do job.
-    pub fn on_event<F>(mut self, handler: F) -> Self
-    where
-        F: Fn(JobEvent) + Send + Sync + 'static,
-    {
-        self.on_event = Some(Box::new(handler));
+    /// Recebe os eventos de todos os jobs. O handler recebe o evento e, depois dele, até 8
+    /// extractors (todos menos o `JobHandler`), e pode ser síncrono ou async:
+    ///
+    /// ```ignore
+    /// .on_event(|event: JobEvent| println!("{} {:?}", event.job_name(), event.kind()))
+    ///
+    /// .on_event(log_event) // async fn log_event(event: JobEvent, RekkaData(db): RekkaData<Db>)
+    /// ```
+    ///
+    /// - Síncrono: roda na task do job, então deve ser rápido.
+    /// - Async: roda em segundo plano, numa task própria, e nenhum job espera por ele. Os eventos
+    ///   são tratados um de cada vez, na ordem em que os jobs os emitem, numa fila sem limite de
+    ///   tamanho; para tratá-los em paralelo, use `tokio::spawn` no handler. O encerramento
+    ///   (`join`/`shutdown`) espera os que ainda estão na fila, até o `shutdown_timeout`: por isso
+    ///   o próprio handler não pode aguardar nenhum dos dois.
+    ///
+    /// Um pânico no handler perde só aquele evento e nunca afeta o job.
+    pub fn on_event<F: EventFn<M>, M>(mut self, handler: F) -> Self {
+        self.on_event = Some((handler.into_handler(), F::validate));
         self
     }
 
@@ -112,9 +129,9 @@ impl QueuesBuilder {
 
     /// Registra um workflow: uma sequência de passos em que a saída de cada um é a entrada do
     /// próximo. Cada passo é uma fila própria, com as opções configuradas no `RekkaWorker` (retry,
-    /// tentativas, timeout, concorrência...), e o workflow só começa pela fila de `J`, o job do
+    /// tentativas, timeout, concorrência...). O workflow começa pela fila de `J`, o job do
     /// primeiro passo: enfileire um `J` com `immediate`, `schedule` ou o reconcile, como em
-    /// qualquer fila.
+    /// qualquer fila. Para entrar direto em outro passo, use [`Queues::workflow`].
     ///
     /// ```ignore
     /// .register_workflow::<CreateCustomer>(|w| {
@@ -131,10 +148,11 @@ impl QueuesBuilder {
     /// (a partir de 1) roda na fila `<J::NAME>.<n>`, com o mesmo `task_id` do job de entrada. Os
     /// passos são identificados pela posição: com execuções em andamento, acrescente passos só no fim.
     pub fn register_workflow<J: RekkaQueue>(mut self, build: impl BuildWorkflow<J>) -> Self {
-        let (key_fn, workers) = build(RekkaWorker::new()).into_parts();
+        let WorkflowParts { key_fn, info, workers } = build(RekkaWorker::new()).into_parts();
         if let Some(key_fn) = key_fn {
             self.key_fns.insert(TypeId::of::<J>(), Box::new(key_fn));
         }
+        self.workflows.insert(J::NAME, info);
         self.workers.extend(workers);
         self
     }
@@ -172,7 +190,8 @@ impl QueuesBuilder {
     }
 
     /// Tempo máximo esperando jobs em execução no encerramento. Ao estourar, os jobs
-    /// são abortados e devolvidos para a fila. Sem limite por padrão.
+    /// são abortados e devolvidos para a fila, e os eventos que um `on_event` async ainda não
+    /// tratou são descartados. Sem limite por padrão.
     pub fn shutdown_timeout(mut self, timeout: Duration) -> Self {
         self.shutdown_timeout = Some(timeout);
         self
@@ -297,12 +316,15 @@ impl QueuesBuilder {
             script.load_async(&mut conn).await?;
         }
 
+        let (on_event, validate_events) = self.on_event.unzip();
+        let (on_event, delivery) = on_event.map(EventSink::new).unzip();
         let shared = Arc::new(Shared {
             conn,
             prefix: self.prefix.into(),
             data: self.data,
             key_fns: self.key_fns,
-            on_event: self.on_event,
+            workflows: self.workflows,
+            on_event,
             completed_ttl_ms: millis(self.completed_ttl),
             buffer,
         });
@@ -313,11 +335,22 @@ impl QueuesBuilder {
         for r in &self.recursive {
             r.validate(&cx)?;
         }
+        if let Some(validate) = validate_events {
+            validate(&RekkaContext::for_events(cx.client.clone()))?;
+        }
 
         let token = CancellationToken::new();
         let tracker = TaskTracker::new();
         let abandoned = Arc::new(AtomicUsize::new(0));
-        let mut aborts = Vec::with_capacity(self.workers.len() + self.recursive.len() + 1);
+        let mut aborts = Vec::with_capacity(self.workers.len() + self.recursive.len() + 3);
+
+        // Num tracker próprio: a entrega dos eventos só termina depois de todas as outras tasks.
+        let events = TaskTracker::new();
+        if let Some(delivery) = delivery.flatten() {
+            let deliver = delivery.run(cx.client.clone(), tracker.clone(), token.clone(), self.shutdown_timeout);
+            aborts.push(events.spawn(deliver).abort_handle());
+        }
+        events.close();
 
         let mut channels = HashMap::with_capacity(self.workers.len());
         for worker in self.workers {
@@ -370,6 +403,7 @@ impl QueuesBuilder {
                 client: cx.client,
                 token,
                 tracker,
+                events,
                 aborts: Mutex::new(aborts),
                 abandoned,
                 handle_signals: self.handle_signals,
@@ -454,6 +488,8 @@ struct Runtime {
     client: RekkaClient,
     token: CancellationToken,
     tracker: TaskTracker,
+    /// Entrega dos eventos a um `on_event` async (vazio sem ele).
+    events: TaskTracker,
     aborts: Mutex<Vec<AbortHandle>>,
     abandoned: Arc<AtomicUsize>,
     handle_signals: bool,
@@ -474,6 +510,7 @@ impl Queues {
             prefix: "rekka".to_owned(),
             data: DataMap::default(),
             on_event: None,
+            workflows: HashMap::new(),
             workers: Vec::new(),
             key_fns: HashMap::new(),
             recursive: Vec::new(),
@@ -512,6 +549,11 @@ impl Queues {
         self.inner.client.immediate_many(jobs).await
     }
 
+    /// Ver [`RekkaClient::workflow`].
+    pub fn workflow<J: RekkaQueue>(&self) -> WorkflowClient<J> {
+        self.inner.client.workflow()
+    }
+
     pub async fn remove<J: RekkaQueue>(&self, task_id: impl ToTaskId) -> Result<Removed> {
         self.inner.client.remove::<J>(task_id).await
     }
@@ -546,7 +588,8 @@ impl Queues {
     }
 
     /// Aguarda o encerramento: via [`shutdown`](Self::shutdown) ou, se habilitado, SIGINT/SIGTERM.
-    /// Para de pegar jobs novos e espera os que estão em execução terminarem.
+    /// Para de pegar jobs novos e espera os que estão em execução terminarem, e um `on_event` async
+    /// tratar os eventos deles.
     pub async fn join(&self) -> Result<()> {
         if self.inner.handle_signals {
             tokio::select! {
@@ -560,7 +603,8 @@ impl Queues {
     }
 
     /// Inicia o encerramento gracioso (imediatamente, mesmo sem `.await`) e retorna um future
-    /// que termina quando todos os jobs em execução finalizarem.
+    /// que termina quando todos os jobs em execução finalizarem e um `on_event` async tratar os
+    /// eventos deles.
     pub fn shutdown(&self) -> impl Future<Output = Result<()>> + Send + '_ {
         self.inner.token.cancel();
         self.drained()
@@ -581,6 +625,7 @@ impl Queues {
 
     async fn drained(&self) -> Result<()> {
         self.inner.tracker.wait().await;
+        self.inner.events.wait().await;
         match self.inner.abandoned.load(Ordering::Relaxed) {
             0 => Ok(()),
             abandoned => Err(RekkaError::ShutdownTimeout { abandoned }),

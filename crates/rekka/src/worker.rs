@@ -443,7 +443,7 @@ where
 
     /// Chama o handler com o contexto desta execução (de onde sai o extractor `JobHandler`).
     fn call(&self, job: J, handler: JobHandler) -> Result<Pin<Box<F::Future>>> {
-        let cx = RekkaContext { client: self.client.clone(), source: EventSource::Queue, job: Some(handler) };
+        let cx = RekkaContext { client: self.client.clone(), source: Some(EventSource::Queue), job: Some(handler) };
         self.f.call(job, &cx)
     }
 
@@ -560,7 +560,6 @@ where
     }
 
     async fn reap(&self) {
-        let shared = self.shared();
         let mut inv = self.keys.invocation(&scripts::REAP_SCRIPT);
         inv.arg(REAP_LIMIT).arg(self.opts.max_attempts.unwrap_or(0)).arg(self.tomb_ms());
         let rows: Vec<(String, String, u32, Option<String>)> = match inv.invoke_async(&mut self.client.conn()).await {
@@ -577,7 +576,7 @@ where
                 _ => JobEventKind::Stalled,
             };
             warn!(queue = self.name, task_id = %id, ?kind, "rekka: lease expired, job recovered");
-            shared.emit(|| JobEvent {
+            self.client.emit(|| JobEvent {
                 task_id: Some(id),
                 attempt,
                 error: Some("lease expired: the worker running this job stopped responding".into()),
@@ -647,7 +646,7 @@ where
             kind = JobEventKind::Discarded;
         }
 
-        self.shared().emit(|| JobEvent {
+        self.client.emit(|| JobEvent {
             task_id: Some(id),
             attempt,
             error,
@@ -720,7 +719,7 @@ where
         return;
     }
 
-    rt.shared().emit(|| JobEvent {
+    rt.client.emit(|| JobEvent {
         task_id: Some(id.clone()),
         attempt,
         payload: payload.clone(),

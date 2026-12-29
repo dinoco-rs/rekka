@@ -2,13 +2,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rekka::{
-    FromContext, JobEventKind, JobHandler, Queues, RekkaContext, RekkaData, RekkaError, RekkaQueue, Removed,
-    RetryPolicy, StepResult,
+    Enqueued, FromContext, JobEvent, JobEventKind, JobHandler, Queues, RekkaClient, RekkaContext, RekkaData,
+    RekkaError, RekkaQueue, Removed, RetryPolicy, StepResult,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
 use crate::common::{Events, Probe, TestEnv, eventually, eventually_async, ms};
+use crate::outage::RedisProxy;
 
 /// Job de entrada: o workflow só começa por ele.
 #[derive(Serialize, Deserialize, RekkaQueue, Clone)]
@@ -360,5 +361,271 @@ async fn janitor_repairs_step_queues() {
     );
     assert_eq!(probe.runs_of("signup.2@lost")[0].value, 70);
     assert_eq!(probe.count_of("signup@lost"), 0);
+    q.shutdown().await.unwrap();
+}
+
+fn account(account: i64, value: i64) -> Account {
+    Account { account, value, mode: "ok".into(), trail: vec!["signup".into()] }
+}
+
+/// Entrar num passo do meio executa dali em diante, com o `task_id` dado, e nunca os anteriores.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_can_start_at_any_later_step() {
+    let env = TestEnv::new();
+    let (probe, events) = (Probe::new(), Events::default());
+    let q = start(&env, &probe, &events).await;
+    let workflow = q.workflow::<Signup>();
+
+    // Pelo nome, pela posição, em lote e com `task_id` numérico.
+    assert_eq!(workflow.step("validate").immediate("h1", account(1, 5)).await.unwrap(), Enqueued::Created);
+    let mut last = account(1, 7);
+    last.trail.push("signup.1".into());
+    assert_eq!(workflow.step_at(2).immediate(42, last).await.unwrap(), Enqueued::Created);
+    let many = workflow.step("validate").immediate_many([("m1", account(1, 1)), ("m2", account(1, 2))]).await.unwrap();
+    assert_eq!(many, [Enqueued::Created, Enqueued::Created]);
+
+    let last_step = |id: &str| probe.runs_of(&format!("signup.2@{id}")).iter().map(|r| r.value).collect::<Vec<_>>();
+    assert!(
+        eventually(Duration::from_secs(5), || ["h1", "42", "m1", "m2"].iter().all(|id| last_step(id).len() == 1)).await,
+        "{:?}",
+        probe.per_task()
+    );
+    assert_eq!(["h1", "42", "m1", "m2"].map(|id| last_step(id)[0]), [50, 7, 10, 20]);
+    for id in ["h1", "m1", "m2"] {
+        assert_eq!((probe.count_of(&format!("signup@{id}")), probe.count_of(&format!("signup.1@{id}"))), (0, 1));
+    }
+    assert_eq!((probe.count_of("signup@42"), probe.count_of("signup.1@42")), (0, 0));
+    assert!(eventually_async(Duration::from_secs(3), || async { leftovers(&env).await.is_empty() }).await);
+    q.shutdown().await.unwrap();
+}
+
+/// Num passo vale o mesmo upsert de uma fila: o `task_id` que ainda aguarda recebe a nova entrada.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn enqueueing_a_waiting_step_again_replaces_its_input() {
+    let env = TestEnv::new();
+    let (probe, events) = (Probe::new(), Events::default());
+    let q = start(&env, &probe, &events).await;
+    let step = q.workflow::<Signup>().step("validate");
+
+    let later = Duration::from_secs(3600);
+    assert_eq!(step.schedule_in("u1", account(1, 1), later).await.unwrap(), Enqueued::Created);
+    let at = rekka::chrono::Utc::now() + later;
+    assert_eq!(step.schedule("u1", account(1, 2), at).await.unwrap(), Enqueued::Updated);
+    tokio::time::sleep(ms(400)).await;
+    assert_eq!(probe.count(), 0, "a scheduled step ran early");
+    // O job de entrada com o mesmo `task_id` é de outra fila: não existe.
+    assert_eq!(q.state::<Signup>("u1").await.unwrap(), None);
+
+    assert_eq!(step.schedule_in("u1", account(1, 3), ms(200)).await.unwrap(), Enqueued::Updated);
+    assert!(eventually(Duration::from_secs(5), || probe.count_of("signup.2@u1") == 1).await, "{:?}", probe.per_task());
+    assert_eq!(probe.runs_of("signup.1@u1").iter().map(|r| r.value).collect::<Vec<_>>(), [3]);
+    q.shutdown().await.unwrap();
+}
+
+/// Quem entra no meio informa a key, que divide o limite com as execuções vindas da entrada e
+/// acompanha os próximos passos.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_step_input_carries_its_concurrency_key() {
+    let env = TestEnv::new();
+    let probe = Probe::new();
+    let q = env
+        .builder()
+        .data_arc(probe.clone())
+        .register_workflow::<Signup>(|w| {
+            w.concurrency(8)
+                .concurrency_by_key(|job| job.account)
+                .start_with(quick_create)
+                .then(slow_step)
+                .then(slow_step)
+        })
+        .start()
+        .await
+        .unwrap();
+
+    let step = || q.workflow::<Signup>().step_at::<Account>(1);
+    let err = step().immediate("k0", account(1, 0)).await.unwrap_err();
+    assert!(matches!(&err, RekkaError::InvalidStep(msg) if msg.contains("concurrency_by_key")), "{err}");
+
+    q.immediate_many([signup("k1", 1, "ok"), signup("k2", 1, "ok")]).await.unwrap();
+    let keyed = step().concurrency_by_key(|acc| acc.account);
+    keyed.immediate_many([("k3", account(1, 0)), ("k4", account(1, 0)), ("k5", account(2, 0))]).await.unwrap();
+    assert!(
+        eventually(Duration::from_secs(10), || ["k1", "k2", "k3", "k4", "k5"]
+            .iter()
+            .all(|id| probe.count_of(&format!("signup.2@{id}")) == 1))
+        .await,
+        "{:?}",
+        probe.per_task()
+    );
+    assert_eq!(probe.keys.violations(), 0, "two jobs with the same key ran at once in a step");
+    assert_eq!(probe.count_of("signup.1@k0"), 0);
+    q.shutdown().await.unwrap();
+}
+
+/// O que daria errado só na execução (ou nunca executaria) falha já no enqueue, sem gravar nada.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn invalid_steps_are_rejected() {
+    let env = TestEnv::new();
+    let q = env
+        .builder()
+        .data_arc(Probe::new())
+        .register_workflow(|w| w.start_with(quick_create).then(slow_step).then(slow_step).then(last))
+        .start()
+        .await
+        .unwrap();
+    let workflow = q.workflow::<Signup>();
+    let rejected = |res: rekka::Result<Enqueued>, text: &str| match res {
+        Err(RekkaError::InvalidStep(msg)) => assert!(msg.contains(text) && msg.contains("`signup`"), "{msg}"),
+        other => panic!("expected InvalidStep({text}), got {other:?}"),
+    };
+
+    rejected(workflow.step("typo").immediate("x", account(1, 1)).await, "quick_create, slow_step, slow_step, last");
+    rejected(workflow.step("slow_step").immediate("x", account(1, 1)).await, "more than one step");
+    rejected(workflow.step("quick_create").immediate("x", signup("x", 1, "ok")).await, "entry queue");
+    rejected(workflow.step_at(0).immediate("x", signup("x", 1, "ok")).await, "entry queue");
+    rejected(workflow.step_at(4).immediate("x", account(1, 1)).await, "no step 4");
+    for step in [workflow.step_at(1), workflow.step("last")] {
+        let res = step.immediate("x", signup("x", 1, "ok")).await;
+        assert!(matches!(&res, Err(RekkaError::Serialization(e)) if e.to_string().contains("trail")), "{res:?}");
+    }
+    let res = workflow.step("last").immediate("", account(1, 1)).await;
+    assert!(matches!(res, Err(RekkaError::InvalidTaskId)), "{res:?}");
+
+    assert!(leftovers(&env).await.is_empty(), "{:?}", leftovers(&env).await);
+    q.shutdown().await.unwrap();
+}
+
+mod handlers {
+    use super::*;
+
+    pub async fn relay<T: Send>(input: T) -> Result<T, String> {
+        Ok(input)
+    }
+
+    pub struct Checks;
+
+    impl Checks {
+        pub async fn check(acc: Account) -> Result<Account, String> {
+            Ok(acc)
+        }
+    }
+}
+
+/// O nome do passo é o da função, sem o módulo, o tipo do `impl` nem os argumentos genéricos.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn steps_are_named_after_their_functions() {
+    let env = TestEnv::new();
+    let probe = Probe::new();
+    let q = env
+        .builder()
+        .data_arc(probe.clone())
+        .register_workflow::<Signup>(|w| {
+            w.concurrency_by_key(|job| job.account)
+                .start_with(quick_create)
+                .then(handlers::relay::<Account>)
+                .then(handlers::Checks::check)
+                .then(last)
+        })
+        .start()
+        .await
+        .unwrap();
+    let workflow = q.workflow::<Signup>();
+
+    for (i, name) in ["relay", "check", "last"].into_iter().enumerate() {
+        let step = workflow.step(name).concurrency_by_key(|acc: &Account| acc.account);
+        assert_eq!(step.immediate(name, account(1, i as i64)).await.unwrap(), Enqueued::Created);
+    }
+    let done = |id: &str| probe.count_of(&format!("signup.3@{id}")) == 1;
+    assert!(
+        eventually(Duration::from_secs(5), || ["relay", "check", "last"].into_iter().all(done)).await,
+        "{:?}",
+        probe.per_task()
+    );
+    q.shutdown().await.unwrap();
+}
+
+/// Um processo que só produz não conhece os passos: escolhe pela posição.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_producer_enqueues_a_step_by_position() {
+    let env = TestEnv::new();
+    let (probe, events) = (Probe::new(), Events::default());
+    let producer = env.producer().await;
+    let workflow = producer.workflow::<Signup>();
+
+    let res = workflow.step("validate").immediate("p1", account(1, 1)).await;
+    assert!(matches!(&res, Err(RekkaError::InvalidStep(msg)) if msg.contains("step_at")), "{res:?}");
+    assert_eq!(workflow.step_at(1).immediate("p1", account(1, 4)).await.unwrap(), Enqueued::Created);
+
+    let q = start(&env, &probe, &events).await;
+    assert!(eventually(Duration::from_secs(5), || probe.count_of("signup.2@p1") == 1).await, "{:?}", probe.per_task());
+    assert_eq!((probe.count_of("signup@p1"), probe.runs_of("signup.2@p1")[0].value), (0, 40));
+    q.shutdown().await.unwrap();
+    producer.shutdown().await.unwrap();
+}
+
+/// Com o Redis fora, as entradas vão para o buffer local e chegam, na ordem, cada uma ao seu passo.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn step_inputs_survive_a_redis_outage() {
+    let env = TestEnv::new();
+    let proxy = RedisProxy::start().await;
+    let (probe, events) = (Probe::new(), Events::default());
+    let producer = env.builder_at(proxy.url()).start().await.unwrap();
+    let q = start(&env, &probe, &events).await;
+
+    proxy.down();
+    let workflow = producer.workflow::<Signup>();
+    let mut end = account(1, 9);
+    end.trail.push("signup.1".into());
+    assert_eq!(producer.immediate(signup("b0", 1, "ok")).await.unwrap(), Enqueued::Buffered);
+    assert_eq!(workflow.step_at(1).immediate("b1", account(1, 1)).await.unwrap(), Enqueued::Buffered);
+    assert_eq!(workflow.step_at(2).immediate("b2", end).await.unwrap(), Enqueued::Buffered);
+    assert_eq!(env.buffered(), ["b0", "b1", "b2"]);
+
+    proxy.up().await;
+    let runs = |id: &str| ["signup", "signup.1", "signup.2"].map(|step| probe.count_of(&format!("{step}@{id}")));
+    assert!(
+        eventually(Duration::from_secs(10), || ["b0", "b1", "b2"].iter().all(|id| runs(id)[2] == 1)).await,
+        "{:?}",
+        probe.per_task()
+    );
+    assert_eq!(["b0", "b1", "b2"].map(runs), [[1, 1, 1], [0, 1, 1], [0, 0, 1]]);
+    producer.shutdown().await.unwrap();
+    q.shutdown().await.unwrap();
+}
+
+async fn flaky(acc: Account, RekkaData(probe): RekkaData<Probe>, h: JobHandler) -> Result<Account, String> {
+    record(&probe, &h, acc.value);
+    if acc.value < 0 { Err("negative value".into()) } else { Ok(acc) }
+}
+
+/// Retoma no passo em que a execução morreu, com a entrada corrigida.
+async fn resume(event: JobEvent, client: RekkaClient) {
+    if !event.is_dead() || event.job_name() != "signup.1" {
+        return;
+    }
+    let (Some(id), Some(payload)) = (event.task_id(), event.payload()) else { return };
+    let mut acc: Account = serde_json::from_str(payload).unwrap();
+    acc.value = -acc.value;
+    client.workflow::<Signup>().step("flaky").immediate(id, acc).await.unwrap();
+}
+
+/// As duas pontas juntas: um `on_event` com extractor retoma uma execução morta no passo dela.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_event_handler_resumes_a_dead_run_at_its_step() {
+    let env = TestEnv::new();
+    let probe = Probe::new();
+    let q = env
+        .builder()
+        .data_arc(probe.clone())
+        .on_event(resume)
+        .register_workflow(|w| w.retry(RetryPolicy::Cancel).start_with(quick_create).then(flaky).then(last))
+        .start()
+        .await
+        .unwrap();
+
+    q.immediate(Signup { value: -3, ..signup("d1", 1, "ok") }).await.unwrap();
+    assert!(eventually(Duration::from_secs(5), || probe.count_of("signup.2@d1") == 1).await, "{:?}", probe.per_task());
+    assert_eq!(probe.count_of("signup@d1"), 1, "the first step ran again");
+    assert_eq!(probe.runs_of("signup.1@d1").iter().map(|r| r.value).collect::<Vec<_>>(), [-3, 3]);
     q.shutdown().await.unwrap();
 }

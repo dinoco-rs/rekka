@@ -25,14 +25,14 @@ pub use cache::{Cache, CacheBuilder, RekkaCache};
 pub use client::{Enqueued, JobState, QueueStats, ReconcileHandler, RekkaClient, Removed};
 pub use context::{FromContext, RekkaContext, RekkaData};
 pub use error::{RekkaError, Result};
-pub use event::{EventSource, JobEvent, JobEventKind};
+pub use event::{EventFn, EventOutput, EventSource, JobEvent, JobEventKind};
 pub use handler::{FutureSize, IntoTaskResult, JobFn, TaskFn};
 pub use job::{IntoExecutionResult, JobHandler, RekkaExecutionResult, RekkaQueue, RetryPolicy, ToTaskId};
 pub use recursive::{RecursiveWorker, RekkaRecursiveWorker};
 pub use rekka_derives::{RekkaCache, RekkaQueue};
 pub use runtime::{Queues, QueuesBuilder};
 pub use worker::{RekkaWorker, Worker};
-pub use workflow::{BuildWorkflow, IntoStepResult, StepResult, Workflow};
+pub use workflow::{BuildWorkflow, IntoStepResult, StepResult, Workflow, WorkflowClient, WorkflowStep};
 
 pub use chrono;
 

@@ -30,23 +30,29 @@ impl DataMap {
 pub struct RekkaContext {
     pub(crate) client: RekkaClient,
     /// Quem chama o handler: fila (inclusive passos de workflow), worker recorrente ou reconcile.
-    pub(crate) source: EventSource,
+    /// `None` no handler de eventos.
+    pub(crate) source: Option<EventSource>,
     /// Execução atual: presente só ao chamar o handler de um job.
     pub(crate) job: Option<JobHandler>,
 }
 
 impl RekkaContext {
     pub(crate) fn new(client: RekkaClient, source: EventSource) -> Self {
-        Self { client, source, job: None }
+        Self { client, source: Some(source), job: None }
     }
 
     /// O mesmo contexto, para quem chama handlers de `source`.
     pub(crate) fn for_source(&self, source: EventSource) -> Self {
-        Self { client: self.client.clone(), source, job: None }
+        Self::new(self.client.clone(), source)
+    }
+
+    /// Contexto do handler de `on_event`.
+    pub(crate) fn for_events(client: RekkaClient) -> Self {
+        Self { client, source: None, job: None }
     }
 
     /// Execução atual (o mesmo valor do extractor [`JobHandler`]). `None` em workers recorrentes,
-    /// no reconcile e no `validate` de um extractor.
+    /// no reconcile, no handler de eventos e no `validate` de um extractor.
     pub fn job(&self) -> Option<&JobHandler> {
         self.job.as_ref()
     }
@@ -65,11 +71,11 @@ impl RekkaContext {
     }
 }
 
-/// Argumentos extraídos do contexto para handlers de jobs, workers recorrentes e reconcile.
+/// Argumentos extraídos do contexto para handlers de jobs, workers recorrentes, reconcile e eventos.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not an extractor",
     label = "this argument is not the job and does not implement `FromContext`",
-    note = "after the job, a handler only takes extractors: `JobHandler`, `RekkaData<T>`, `RekkaClient`, `Cache`, \
+    note = "after the job (or the event, in `on_event`), a handler only takes extractors: `JobHandler`, `RekkaData<T>`, `RekkaClient`, `Cache`, \
             `ReconcileHandler` or your own type implementing `FromContext`"
 )]
 pub trait FromContext: Sized + Send + 'static {
@@ -114,8 +120,8 @@ impl<T: Send + Sync + 'static> FromContext for RekkaData<T> {
     }
 }
 
-/// Só em handlers de job (filas e passos de workflow). Num worker recorrente ou no reconcile, o
-/// `start()` falha.
+/// Só em handlers de job (filas e passos de workflow). Num worker recorrente, no reconcile ou no
+/// handler de eventos, o `start()` falha.
 impl FromContext for JobHandler {
     #[inline]
     fn from_context(cx: &RekkaContext) -> Result<Self> {
@@ -124,16 +130,14 @@ impl FromContext for JobHandler {
 
     fn validate(cx: &RekkaContext) -> Result<()> {
         match cx.source {
-            EventSource::Queue => Ok(()),
-            EventSource::Recursive | EventSource::Reconcile => {
-                Err(RekkaError::InvalidConfig(JOB_HANDLER_OUTSIDE_JOB.into()))
-            }
+            Some(EventSource::Queue) => Ok(()),
+            _ => Err(RekkaError::InvalidConfig(JOB_HANDLER_OUTSIDE_JOB.into())),
         }
     }
 }
 
 const JOB_HANDLER_OUTSIDE_JOB: &str =
-    "`JobHandler` is only available to job handlers, not to recurring workers or reconcile functions";
+    "`JobHandler` is only available to job handlers, not to recurring workers, reconcile functions or event handlers";
 
 impl FromContext for RekkaClient {
     #[inline]

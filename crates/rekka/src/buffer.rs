@@ -1,6 +1,7 @@
 //! Buffer local dos enqueues feitos com o Redis fora do ar.
 //!
-//! `immediate`, `schedule`, `schedule_in` e `immediate_many` que falham por falta de conexão
+//! `immediate`, `schedule`, `schedule_in` e `immediate_many` (de uma fila ou de um passo de
+//! workflow) que falham por falta de conexão
 //! gravam os jobs num arquivo (um JSON por linha) e retornam [`Enqueued::Buffered`](crate::Enqueued).
 //! Uma task envia o arquivo, na ordem, assim que o Redis responde. Enquanto houver algo pendente,
 //! enqueues novos também vão para o arquivo, para uma versão antiga de um job nunca sobrescrever
@@ -38,8 +39,11 @@ const MAX_SLOTS: usize = 1024;
 /// Um job no buffer, já no formato do script de enqueue.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Entry {
-    /// Fila.
+    /// Fila (num workflow, a de entrada).
     pub(crate) q: String,
+    /// Passo do workflow (0 = a própria fila).
+    #[serde(default, skip_serializing_if = "is_entry")]
+    pub(crate) s: usize,
     pub(crate) id: String,
     /// Payload (JSON do job).
     pub(crate) p: String,
@@ -47,6 +51,10 @@ pub(crate) struct Entry {
     pub(crate) due: String,
     /// Key de concorrência (vazia sem `concurrency_by_key`).
     pub(crate) k: String,
+}
+
+fn is_entry(step: &usize) -> bool {
+    *step == 0
 }
 
 pub(crate) struct Buffer {
@@ -241,9 +249,9 @@ async fn send_file(
     let mut rest = entries.as_slice();
     let mut sent = 0;
     while let Some((first, _)) = rest.first() {
-        let n = rest.iter().take(ENQUEUE_CHUNK).take_while(|(e, _)| e.q == first.q).count();
+        let n = rest.iter().take(ENQUEUE_CHUNK).take_while(|(e, _)| (&e.q, e.s) == (&first.q, first.s)).count();
         let (chunk, tail) = rest.split_at(n);
-        let keys = QueueKeys::new(prefix, &first.q);
+        let keys = QueueKeys::for_step(prefix, &first.q, first.s);
         let jobs = chunk.iter().map(|(e, _)| (e.id.as_str(), e.p.as_str(), e.due.as_str(), e.k.as_str()));
         send_jobs(&mut conn, &keys, "u", jobs).await?;
         mark_sent(chunk[n - 1].1).map_err(io_error)?;

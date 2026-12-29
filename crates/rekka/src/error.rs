@@ -14,6 +14,9 @@ pub enum RekkaError {
     InvalidConfig(String),
     /// O `task_id` do job é inválido (vazio).
     InvalidTaskId,
+    /// O passo de workflow escolhido em [`WorkflowClient`](crate::WorkflowClient) não existe, é
+    /// ambíguo ou precisa de uma key de concorrência.
+    InvalidStep(String),
     /// A chave do cache é inválida (vazia).
     InvalidKey,
     /// O encerramento gracioso estourou o `shutdown_timeout`; os jobs abandonados
@@ -35,6 +38,7 @@ impl fmt::Display for RekkaError {
             Self::MissingData(ty) => write!(f, "missing data `{ty}`: register it with `.data(...)`"),
             Self::InvalidConfig(msg) => write!(f, "invalid configuration: {msg}"),
             Self::InvalidTaskId => f.write_str("invalid task_id: it must not be empty"),
+            Self::InvalidStep(msg) => write!(f, "invalid workflow step: {msg}"),
             Self::InvalidKey => f.write_str("invalid cache key: it must not be empty"),
             Self::ShutdownTimeout { abandoned } => {
                 write!(f, "shutdown timed out; {abandoned} job(s) were returned to their queues")

@@ -9,10 +9,7 @@ pub(crate) struct QueueAddr {
 
 impl QueueAddr {
     pub(crate) fn keys(&self, prefix: &str) -> QueueKeys {
-        match self.step {
-            0 => QueueKeys::new(prefix, self.root),
-            step => QueueKeys::with_base(format!("{prefix}:{{{}}}:{step}:", self.root)),
-        }
+        QueueKeys::for_step(prefix, self.root, self.step)
     }
 }
 
@@ -28,6 +25,14 @@ pub(crate) struct QueueKeys {
 impl QueueKeys {
     pub(crate) fn new(prefix: &str, name: &str) -> Self {
         Self::with_base(format!("{prefix}:{{{name}}}:"))
+    }
+
+    /// Chaves do passo `step` do workflow de entrada `root` (ver [`QueueAddr`]).
+    pub(crate) fn for_step(prefix: &str, root: &str, step: usize) -> Self {
+        match step {
+            0 => Self::new(prefix, root),
+            step => Self::with_base(format!("{prefix}:{{{root}}}:{step}:")),
+        }
     }
 
     fn with_base(base: String) -> Self {

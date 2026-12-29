@@ -24,7 +24,7 @@ pub struct OtherJob {
     task_id: u64,
 }
 
-/// Entrada do workflow: o fluxo só começa enfileirando este job.
+/// Entrada do workflow: o fluxo começa enfileirando este job.
 #[derive(Serialize, Deserialize, RekkaQueue)]
 #[rekka(name = "create_customer")]
 pub struct CreateCustomerJob {
@@ -61,7 +61,7 @@ async fn main() -> rekka::Result<()> {
     let queues = Queues::new(redis_url)
         .data(MyData { sender: "no-reply@example.com".into() })
         .with_reconcile(reconcile_function, Duration::from_secs(300))
-        .on_event(event_handler)
+        .on_event(log_event)
         .register::<MailJob>(|w| {
             w.retry(policy.clone())
                 .concurrency(5)
@@ -101,6 +101,13 @@ async fn main() -> rekka::Result<()> {
         })
         .await?;
 
+    // Entra direto num passo do meio, com o `task_id` da execução: os passos anteriores não executam.
+    queues
+        .workflow::<CreateCustomerJob>()
+        .step("send_welcome_email")
+        .immediate("customer-2", Customer { id: 2, name: "Grace".into(), email: "grace@example.com".into() })
+        .await?;
+
     // Cache: standalone (`Cache::new(url).await?`) ou compartilhando a conexão das filas.
     let cache = queues.cache();
     let businesses = vec![Business { id: 1, name: "Acme".into() }, Business { id: 2, name: "Globex".into() }];
@@ -118,11 +125,13 @@ async fn main() -> rekka::Result<()> {
     queues.join().await
 }
 
-fn event_handler(event: JobEvent) {
+/// Async: roda em segundo plano, um evento de cada vez, sem segurar os jobs. Um `fn` comum também serve,
+/// e roda na task do job. Depois do evento vêm os extractors, como nos handlers de job.
+async fn log_event(event: JobEvent, RekkaData(state): RekkaData<MyData>) {
     if event.is_success()
         && let Some(job) = event.get_job::<MailJob>()
     {
-        println!("mail {} sent to {}", job.task_id, job.to);
+        println!("mail {} sent from {} to {}", job.task_id, state.sender, job.to);
     }
     if event.is_dead() {
         eprintln!("{} {:?} gave up: {:?}", event.job_name(), event.task_id(), event.error());
